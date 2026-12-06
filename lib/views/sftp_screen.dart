@@ -11,6 +11,7 @@ import 'package:dartssh2/dartssh2.dart';
 import '../models/host_model.dart';
 import '../models/terminal_session_model.dart';
 import '../providers/app_provider.dart';
+import '../services/file_io.dart';
 import '../services/sftp_service.dart';
 import '../theme/app_theme.dart';
 
@@ -34,6 +35,20 @@ class _SftpScreenState extends State<SftpScreen> {
   bool _isSimulated = false;
   String? _errorMessage;
 
+  bool _isTransferring = false;
+  bool _isCancelling = false;
+  SftpTransferDirection _transferDirection = SftpTransferDirection.upload;
+  String _transferFileName = '';
+  String? _transferSourcePath;
+  String? _transferDestinationPath;
+  int _transferFileIndex = 0;
+  int _transferTotalFiles = 0;
+  int _transferBytes = 0;
+  int _transferBytesTotal = 0;
+  double _transferBytesPerSec = 0;
+  SftpTransferCancelToken? _activeCancelToken;
+  String? _lastDownloadPath;
+
   String _searchQuery = '';
   bool _showHiddenFiles = true;
 
@@ -55,6 +70,7 @@ class _SftpScreenState extends State<SftpScreen> {
 
   @override
   void dispose() {
+    _activeCancelToken?.cancel();
     _pathController.dispose();
     _searchController.dispose();
     super.dispose();
@@ -197,35 +213,165 @@ class _SftpScreenState extends State<SftpScreen> {
 
   // ==================== File Operations ====================
 
+  void _beginTransfer({
+    required SftpTransferDirection direction,
+    required String fileName,
+    required int totalBytes,
+    String? sourcePath,
+    String? destinationPath,
+    int fileIndex = 1,
+    int totalFiles = 1,
+  }) {
+    if (!mounted) return;
+    setState(() {
+      _isTransferring = true;
+      _isCancelling = false;
+      _activeCancelToken = SftpTransferCancelToken();
+      _transferDirection = direction;
+      _transferFileName = fileName;
+      _transferSourcePath = sourcePath;
+      _transferDestinationPath = destinationPath;
+      _transferFileIndex = fileIndex;
+      _transferTotalFiles = totalFiles;
+      _transferBytes = 0;
+      _transferBytesTotal = totalBytes;
+      _transferBytesPerSec = 0;
+    });
+  }
+
+  void _endTransfer() {
+    if (!mounted) return;
+    setState(() {
+      _isTransferring = false;
+      _isCancelling = false;
+      _activeCancelToken = null;
+      _transferFileName = '';
+      _transferSourcePath = null;
+      _transferDestinationPath = null;
+      _transferFileIndex = 0;
+      _transferTotalFiles = 0;
+      _transferBytes = 0;
+      _transferBytesTotal = 0;
+      _transferBytesPerSec = 0;
+    });
+  }
+
+  void _cancelActiveTransfer() {
+    if (!_isTransferring || _isCancelling) return;
+    setState(() => _isCancelling = true);
+    _activeCancelToken?.cancel();
+  }
+
+  SftpProgressCallback _createProgressHandler(Stopwatch stopwatch) {
+    int lastUiUpdateMs = -50;
+    return (transferred, total) {
+      if (!mounted || _isCancelling) return;
+      final elapsedMs = stopwatch.elapsedMilliseconds;
+      final isBoundary = transferred == 0 ||
+          total != _transferBytesTotal ||
+          (total > 0 && transferred >= total);
+      if (!isBoundary && elapsedMs - lastUiUpdateMs < 50) {
+        return;
+      }
+      lastUiUpdateMs = elapsedMs;
+      final speed = elapsedMs > 0 ? (transferred * 1000.0 / elapsedMs) : 0.0;
+      setState(() {
+        _transferBytes = transferred;
+        _transferBytesTotal = total;
+        _transferBytesPerSec = speed;
+      });
+    };
+  }
+
+  Future<void> _chooseDownloadFolder(AppProvider provider) async {
+    try {
+      final currentDir =
+          (provider.settings['sftpDownloadDir'] as String? ?? '').trim();
+      final initialDir = currentDir.isNotEmpty
+          ? currentDir
+          : await getDefaultDownloadsDirectory();
+      final pickedDir = await FilePicker.getDirectoryPath(
+        dialogTitle: 'Choose SFTP Download Folder',
+        initialDirectory: initialDir,
+      );
+      if (pickedDir != null && pickedDir.trim().isNotEmpty) {
+        provider.updateSetting('sftpDownloadDir', pickedDir.trim());
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Could not select download folder: $e'),
+            backgroundColor: AppColors.rose,
+          ),
+        );
+      }
+    }
+  }
+
   Future<void> _uploadFiles() async {
+    if (_isTransferring) return;
+
+    int uploaded = 0;
     try {
       final List<PlatformFile> files = await FilePicker.pickFiles();
 
-      if (files.isEmpty) return;
+      if (files.isEmpty || !mounted) return;
 
-      int uploaded = 0;
-      for (final file in files) {
-        final Uint8List bytes = await file.xFile.readAsBytes();
+      final totalFiles = files.length;
+
+      for (int i = 0; i < files.length; i++) {
+        final file = files[i];
+        final totalBytes = await file.xFile.length();
 
         final remoteFile = _currentPath == '/'
             ? '/${file.name}'
             : '$_currentPath/${file.name}';
 
-        await SftpService.writeFile(
-          sftp: _sftpClient,
-          remotePath: remoteFile,
-          bytes: bytes,
-          isSimulated: _isSimulated,
+        _beginTransfer(
+          direction: SftpTransferDirection.upload,
+          fileName: file.name,
+          totalBytes: totalBytes,
+          destinationPath: remoteFile,
+          fileIndex: i + 1,
+          totalFiles: totalFiles,
         );
+
+        final stopwatch = Stopwatch()..start();
+        try {
+          await SftpService.uploadStream(
+            sftp: _sftpClient,
+            remotePath: remoteFile,
+            stream: file.xFile.openRead(),
+            totalBytes: totalBytes,
+            isSimulated: _isSimulated,
+            onProgress: _createProgressHandler(stopwatch),
+            cancelToken: _activeCancelToken,
+          );
+        } finally {
+          stopwatch.stop();
+        }
         uploaded++;
       }
 
-      _loadDirectory();
+      await _loadDirectory();
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text('Uploaded $uploaded file(s) successfully!'),
             backgroundColor: AppColors.emerald,
+          ),
+        );
+      }
+    } on SftpTransferCancelledException {
+      if (uploaded > 0) {
+        await _loadDirectory();
+      }
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Upload cancelled'),
+            backgroundColor: AppColors.amber,
           ),
         );
       }
@@ -238,32 +384,134 @@ class _SftpScreenState extends State<SftpScreen> {
           ),
         );
       }
+    } finally {
+      _endTransfer();
     }
   }
 
-  Future<void> _downloadFile(SftpItem item) async {
+  Future<void> _downloadFile(
+    SftpItem item, {
+    bool useSystemSaveDialog = false,
+  }) async {
+    if (_isTransferring) return;
+
+    final provider = Provider.of<AppProvider>(context, listen: false);
+    final configuredDir =
+        (provider.settings['sftpDownloadDir'] as String? ?? '').trim();
+
+    SftpDownloadTarget? selectedTarget;
+    if (!kIsWeb && !useSystemSaveDialog) {
+      final initialDir = configuredDir.isNotEmpty
+          ? configuredDir
+          : (await getDefaultDownloadsDirectory() ?? '');
+      if (!mounted) return;
+      selectedTarget = await showDialog<SftpDownloadTarget>(
+        context: context,
+        builder: (ctx) => SftpDownloadDestinationDialog(
+          itemName: item.name,
+          remotePath: item.path,
+          fileSizeFormatted: item.formattedSize,
+          initialDirectory: initialDir,
+          defaultRememberDirectory: configuredDir.isNotEmpty,
+        ),
+      );
+      if (selectedTarget == null || !mounted) return;
+      if (selectedTarget.rememberDirectory &&
+          selectedTarget.directory.isNotEmpty) {
+        provider.updateSetting('sftpDownloadDir', selectedTarget.directory);
+      }
+    }
+
+    final plannedDestination = selectedTarget?.fullPath;
+    BinaryFileWriter? diskWriter;
+
     try {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Fetching "${item.name}"...')),
+      if (selectedTarget != null) {
+        diskWriter = await openBinaryFileWriter(
+          selectedTarget.directory,
+          selectedTarget.fileName,
+        );
+      }
+
+      if (!mounted) {
+        await diskWriter?.abort();
+        return;
+      }
+
+      _beginTransfer(
+        direction: SftpTransferDirection.download,
+        fileName: selectedTarget?.fileName ?? item.name,
+        sourcePath: item.path,
+        destinationPath: plannedDestination,
+        totalBytes: item.size,
       );
 
-      final bytes = await SftpService.readFile(
-        sftp: _sftpClient,
-        remotePath: item.path,
-        isSimulated: _isSimulated,
-      );
+      final stopwatch = Stopwatch()..start();
+      final Uint8List bytes;
+      try {
+        bytes = await SftpService.readFile(
+          sftp: _sftpClient,
+          remotePath: item.path,
+          isSimulated: _isSimulated,
+          expectedSize: item.size,
+          onProgress: _createProgressHandler(stopwatch),
+          onChunk: diskWriter?.addChunk,
+          cancelToken: _activeCancelToken,
+        );
+      } catch (e) {
+        await diskWriter?.abort();
+        rethrow;
+      } finally {
+        stopwatch.stop();
+        _endTransfer();
+      }
 
-      final savedPath = await FilePicker.saveFile(
-        dialogTitle: 'Save ${item.name}',
-        fileName: item.name,
-        bytes: bytes,
-      );
+      String? savedDisplayPath;
+      if (diskWriter != null) {
+        savedDisplayPath = await diskWriter.commit();
+      }
 
-      if (savedPath != null && mounted) {
+      if (savedDisplayPath == null) {
+        final fallbackName = selectedTarget?.fileName ?? item.name;
+        final initialDir = selectedTarget?.directory ??
+            (configuredDir.isNotEmpty
+                ? configuredDir
+                : await getDefaultDownloadsDirectory());
+        final savedUri = await FilePicker.saveFile(
+          dialogTitle: 'Save $fallbackName',
+          fileName: fallbackName,
+          initialDirectory: initialDir,
+          bytes: bytes,
+        );
+        if (savedUri != null) {
+          savedDisplayPath = SftpTransferProgressCard.formatSavedUri(savedUri);
+        }
+      }
+
+      if (savedDisplayPath != null && mounted) {
+        final finalPath = savedDisplayPath;
+        final savedName = selectedTarget?.fileName ?? item.name;
+        setState(() => _lastDownloadPath = finalPath);
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text('Downloaded "${item.name}" successfully!'),
+            content: Text('Downloaded "$savedName" to $finalPath'),
             backgroundColor: AppColors.emerald,
+            action: SnackBarAction(
+              label: 'Copy Path',
+              textColor: Colors.black,
+              onPressed: () {
+                Clipboard.setData(ClipboardData(text: finalPath));
+              },
+            ),
+          ),
+        );
+      }
+    } on SftpTransferCancelledException {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Download cancelled'),
+            backgroundColor: AppColors.amber,
           ),
         );
       }
@@ -967,9 +1215,26 @@ class _SftpScreenState extends State<SftpScreen> {
                 ),
                 const SizedBox(width: 8),
                 ElevatedButton.icon(
-                  onPressed: (_isConnected || _isSimulated) ? _uploadFiles : null,
-                  icon: const Icon(Icons.upload_file, size: 16),
-                  label: const Text('Upload'),
+                  onPressed: (_isConnected || _isSimulated) && !_isTransferring
+                      ? _uploadFiles
+                      : null,
+                  icon: _isTransferring &&
+                          _transferDirection == SftpTransferDirection.upload
+                      ? const SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: Colors.black,
+                          ),
+                        )
+                      : const Icon(Icons.upload_file, size: 16),
+                  label: Text(
+                    _isTransferring &&
+                            _transferDirection == SftpTransferDirection.upload
+                        ? 'Uploading...'
+                        : 'Upload',
+                  ),
                   style: ElevatedButton.styleFrom(
                     backgroundColor: AppColors.cyan,
                     foregroundColor: Colors.black,
@@ -1106,6 +1371,22 @@ class _SftpScreenState extends State<SftpScreen> {
             ),
           ),
 
+          // Transfer Progress Banner (Upload / Download)
+          if (_isTransferring)
+            SftpTransferProgressCard(
+              direction: _transferDirection,
+              fileName: _transferFileName,
+              sourcePath: _transferSourcePath,
+              destinationPath: _transferDestinationPath,
+              fileIndex: _transferFileIndex,
+              totalFiles: _transferTotalFiles,
+              bytesTransferred: _transferBytes,
+              totalBytes: _transferBytesTotal,
+              bytesPerSec: _transferBytesPerSec,
+              isCancelling: _isCancelling,
+              onCancel: _cancelActiveTransfer,
+            ),
+
           // Main Content View
           Expanded(
             child: _selectedHost == null
@@ -1241,9 +1522,17 @@ class _SftpScreenState extends State<SftpScreen> {
                                             // Quick download icon for files
                                             if (!item.isDirectory)
                                               IconButton(
-                                                icon: const Icon(Icons.download, size: 18, color: AppColors.cyan),
+                                                icon: Icon(
+                                                  Icons.download,
+                                                  size: 18,
+                                                  color: _isTransferring
+                                                      ? AppColors.textMuted
+                                                      : AppColors.cyan,
+                                                ),
                                                 tooltip: 'Download',
-                                                onPressed: () => _downloadFile(item),
+                                                onPressed: _isTransferring
+                                                    ? null
+                                                    : () => _downloadFile(item),
                                               ),
 
                                             // Popup options menu
@@ -1261,6 +1550,12 @@ class _SftpScreenState extends State<SftpScreen> {
                                                     break;
                                                   case 'download':
                                                     _downloadFile(item);
+                                                    break;
+                                                  case 'download_as':
+                                                    _downloadFile(
+                                                      item,
+                                                      useSystemSaveDialog: true,
+                                                    );
                                                     break;
                                                   case 'rename':
                                                     _showRenameDialog(item);
@@ -1281,23 +1576,36 @@ class _SftpScreenState extends State<SftpScreen> {
                                                     ],
                                                   ),
                                                 ),
-                                                if (!item.isDirectory)
-                                                  const PopupMenuItem(
+                                                if (!item.isDirectory) ...[
+                                                  PopupMenuItem(
                                                     value: 'download',
-                                                    child: Row(
+                                                    enabled: !_isTransferring,
+                                                    child: const Row(
                                                       children: [
                                                         Icon(Icons.download, size: 16),
-                                                        const SizedBox(width: 8),
+                                                        SizedBox(width: 8),
                                                         Text('Download File'),
                                                       ],
                                                     ),
                                                   ),
+                                                  PopupMenuItem(
+                                                    value: 'download_as',
+                                                    enabled: !_isTransferring,
+                                                    child: const Row(
+                                                      children: [
+                                                        Icon(Icons.drive_file_move_outline, size: 16),
+                                                        SizedBox(width: 8),
+                                                        Text('Save As (System Dialog)...'),
+                                                      ],
+                                                    ),
+                                                  ),
+                                                ],
                                                 const PopupMenuItem(
                                                   value: 'rename',
                                                   child: Row(
                                                     children: [
                                                       Icon(Icons.drive_file_rename_outline, size: 16),
-                                                      const SizedBox(width: 8),
+                                                      SizedBox(width: 8),
                                                       Text('Rename'),
                                                     ],
                                                   ),
@@ -1307,7 +1615,7 @@ class _SftpScreenState extends State<SftpScreen> {
                                                   child: Row(
                                                     children: [
                                                       Icon(Icons.delete_outline, color: AppColors.rose, size: 16),
-                                                      const SizedBox(width: 8),
+                                                      SizedBox(width: 8),
                                                       Text('Delete', style: TextStyle(color: AppColors.rose)),
                                                     ],
                                                   ),
@@ -1326,6 +1634,28 @@ class _SftpScreenState extends State<SftpScreen> {
                                       );
                                     },
                                   ),
+          ),
+
+          // Download Path Selector & Last Saved Path Bar
+          SftpDownloadPathBar(
+            configuredDownloadDir:
+                (provider.settings['sftpDownloadDir'] as String? ?? '').trim(),
+            lastDownloadPath: _lastDownloadPath,
+            isWeb: kIsWeb,
+            onChooseFolder: () => _chooseDownloadFolder(provider),
+            onClearFolder: () => provider.updateSetting('sftpDownloadDir', ''),
+            onCopyLastPath: _lastDownloadPath == null
+                ? null
+                : () {
+                    Clipboard.setData(ClipboardData(text: _lastDownloadPath!));
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(
+                        content: Text('Download path copied to clipboard!'),
+                        duration: Duration(seconds: 2),
+                      ),
+                    );
+                  },
+            onDismissLastPath: () => setState(() => _lastDownloadPath = null),
           ),
 
           // Status & Info Footer
@@ -1352,6 +1682,572 @@ class _SftpScreenState extends State<SftpScreen> {
           ),
         ],
       ),
+    );
+  }
+}
+
+enum SftpTransferDirection { upload, download }
+
+class SftpTransferProgressCard extends StatelessWidget {
+  final SftpTransferDirection direction;
+  final String fileName;
+  final String? sourcePath;
+  final String? destinationPath;
+  final int fileIndex;
+  final int totalFiles;
+  final int bytesTransferred;
+  final int totalBytes;
+  final double bytesPerSec;
+  final bool isCancelling;
+  final VoidCallback? onCancel;
+
+  const SftpTransferProgressCard({
+    super.key,
+    required this.direction,
+    required this.fileName,
+    this.sourcePath,
+    this.destinationPath,
+    required this.fileIndex,
+    required this.totalFiles,
+    required this.bytesTransferred,
+    required this.totalBytes,
+    this.bytesPerSec = 0,
+    this.isCancelling = false,
+    this.onCancel,
+  });
+
+  static String formatSavedUri(Uri uri) {
+    if (uri.scheme == 'file') {
+      return uri.toFilePath();
+    }
+    return uri.path.isNotEmpty && uri.scheme.isEmpty
+        ? uri.path
+        : uri.toString();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bool isUpload = direction == SftpTransferDirection.upload;
+    final bool hasKnownTotal = totalBytes > 0;
+    final double progress = hasKnownTotal
+        ? (bytesTransferred / totalBytes).clamp(0.0, 1.0)
+        : 0.0;
+    final int percent = (progress * 100).round();
+    final bool isComplete = hasKnownTotal && bytesTransferred >= totalBytes;
+    final Color activeColor = isUpload ? AppColors.cyan : AppColors.purple;
+    final Color accentColor = isCancelling
+        ? AppColors.amber
+        : (isComplete ? AppColors.emerald : activeColor);
+    final String actionVerb = isCancelling
+        ? 'Cancelling'
+        : (isUpload ? 'Uploading' : 'Downloading');
+    final String prepText =
+        isUpload ? 'Preparing upload...' : 'Preparing download...';
+    final hasSource = sourcePath != null && sourcePath!.isNotEmpty;
+    final hasDestination =
+        destinationPath != null && destinationPath!.isNotEmpty;
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+      decoration: BoxDecoration(
+        color: AppColors.surface,
+        border: Border(
+          top: const BorderSide(color: AppColors.border),
+          bottom: BorderSide(color: accentColor.withValues(alpha: 0.4)),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              SizedBox(
+                width: 14,
+                height: 14,
+                child: isComplete
+                    ? const Icon(Icons.check_circle, size: 14, color: AppColors.emerald)
+                    : CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: accentColor,
+                      ),
+              ),
+              const SizedBox(width: 8),
+              Icon(
+                isUpload ? Icons.upload_rounded : Icons.download_rounded,
+                size: 15,
+                color: accentColor,
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  fileName.isNotEmpty ? '$actionVerb $fileName' : prepText,
+                  style: const TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: AppColors.textPrimary,
+                  ),
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              if (totalFiles > 1) ...[
+                const SizedBox(width: 8),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: AppColors.surfaceElevated,
+                    borderRadius: BorderRadius.circular(4),
+                    border: Border.all(color: AppColors.border),
+                  ),
+                  child: Text(
+                    'File $fileIndex of $totalFiles',
+                    style: const TextStyle(
+                      fontSize: 11,
+                      color: AppColors.textSecondary,
+                    ),
+                  ),
+                ),
+              ],
+              const SizedBox(width: 10),
+              Text(
+                hasKnownTotal ? '$percent%' : '...',
+                style: TextStyle(
+                  fontFamily: 'monospace',
+                  fontSize: 12,
+                  fontWeight: FontWeight.bold,
+                  color: accentColor,
+                ),
+              ),
+              if (onCancel != null && (!isComplete || isCancelling)) ...[
+                const SizedBox(width: 10),
+                OutlinedButton.icon(
+                  onPressed: isCancelling ? null : onCancel,
+                  icon: const Icon(Icons.close, size: 14),
+                  label: Text(isCancelling ? 'Cancelling...' : 'Cancel'),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: AppColors.rose,
+                    side: BorderSide(color: AppColors.rose.withValues(alpha: 0.6)),
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                    minimumSize: const Size(0, 28),
+                    textStyle: const TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+          if (hasSource || hasDestination) ...[
+            const SizedBox(height: 4),
+            Text(
+              [
+                if (hasSource) 'From: $sourcePath',
+                if (hasDestination) 'To: $destinationPath',
+              ].join('  →  '),
+              style: const TextStyle(
+                fontFamily: 'monospace',
+                fontSize: 11,
+                color: AppColors.textMuted,
+              ),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ],
+          const SizedBox(height: 8),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(4),
+            child: LinearProgressIndicator(
+              value: hasKnownTotal ? progress : null,
+              minHeight: 6,
+              backgroundColor: AppColors.card,
+              valueColor: AlwaysStoppedAnimation<Color>(accentColor),
+            ),
+          ),
+          const SizedBox(height: 6),
+          Row(
+            children: [
+              Text(
+                hasKnownTotal
+                    ? '${SftpService.formatBytes(bytesTransferred)} / ${SftpService.formatBytes(totalBytes)}'
+                    : SftpService.formatBytes(bytesTransferred),
+                style: const TextStyle(
+                  fontFamily: 'monospace',
+                  fontSize: 11,
+                  color: AppColors.textMuted,
+                ),
+              ),
+              const Spacer(),
+              if (bytesPerSec > 0)
+                Text(
+                  '${SftpService.formatBytes(bytesPerSec.round())}/s',
+                  style: const TextStyle(
+                    fontFamily: 'monospace',
+                    fontSize: 11,
+                    color: AppColors.textSecondary,
+                  ),
+                ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class SftpDownloadPathBar extends StatelessWidget {
+  final String configuredDownloadDir;
+  final String? lastDownloadPath;
+  final bool isWeb;
+  final VoidCallback onChooseFolder;
+  final VoidCallback onClearFolder;
+  final VoidCallback? onCopyLastPath;
+  final VoidCallback onDismissLastPath;
+
+  const SftpDownloadPathBar({
+    super.key,
+    required this.configuredDownloadDir,
+    this.lastDownloadPath,
+    this.isWeb = false,
+    required this.onChooseFolder,
+    required this.onClearFolder,
+    this.onCopyLastPath,
+    required this.onDismissLastPath,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final hasCustomDir = configuredDownloadDir.isNotEmpty;
+    final hasLastPath = lastDownloadPath != null && lastDownloadPath!.isNotEmpty;
+
+    if (isWeb && !hasLastPath) {
+      return const SizedBox.shrink();
+    }
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+      decoration: const BoxDecoration(
+        color: AppColors.sidebar,
+        border: Border(top: BorderSide(color: AppColors.border)),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (!isWeb)
+            Row(
+              children: [
+                const Icon(
+                  Icons.folder_special_outlined,
+                  size: 15,
+                  color: AppColors.purple,
+                ),
+                const SizedBox(width: 8),
+                const Text(
+                  'Download path:',
+                  style: TextStyle(fontSize: 11.5, color: AppColors.textSecondary),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    hasCustomDir
+                        ? configuredDownloadDir
+                        : 'Ask every time (Save As dialog)',
+                    style: TextStyle(
+                      fontFamily: hasCustomDir ? 'monospace' : null,
+                      fontSize: 11.5,
+                      color: hasCustomDir
+                          ? AppColors.textPrimary
+                          : AppColors.textMuted,
+                    ),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+                if (hasCustomDir)
+                  IconButton(
+                    icon: const Icon(Icons.close, size: 15, color: AppColors.textMuted),
+                    tooltip: 'Reset to Ask Every Time',
+                    visualDensity: VisualDensity.compact,
+                    onPressed: onClearFolder,
+                  ),
+                OutlinedButton.icon(
+                  onPressed: onChooseFolder,
+                  icon: const Icon(Icons.folder_open, size: 14),
+                  label: Text(hasCustomDir ? 'Change Folder' : 'Choose Folder'),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: AppColors.purple,
+                    side: const BorderSide(color: AppColors.border),
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                    minimumSize: const Size(0, 28),
+                    textStyle: const TextStyle(fontSize: 11.5),
+                  ),
+                ),
+              ],
+            ),
+          if (hasLastPath) ...[
+            if (!isWeb) const SizedBox(height: 4),
+            Row(
+              children: [
+                const Icon(
+                  Icons.check_circle_outline,
+                  size: 14,
+                  color: AppColors.emerald,
+                ),
+                const SizedBox(width: 8),
+                const Text(
+                  'Saved:',
+                  style: TextStyle(fontSize: 11.5, color: AppColors.emerald),
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: SelectableText(
+                    lastDownloadPath!,
+                    style: const TextStyle(
+                      fontFamily: 'monospace',
+                      fontSize: 11.5,
+                      color: AppColors.textPrimary,
+                    ),
+                    maxLines: 1,
+                  ),
+                ),
+                if (onCopyLastPath != null)
+                  IconButton(
+                    icon: const Icon(Icons.copy, size: 14, color: AppColors.cyan),
+                    tooltip: 'Copy Download Path',
+                    visualDensity: VisualDensity.compact,
+                    onPressed: onCopyLastPath,
+                  ),
+                IconButton(
+                  icon: const Icon(Icons.close, size: 14, color: AppColors.textMuted),
+                  tooltip: 'Dismiss',
+                  visualDensity: VisualDensity.compact,
+                  onPressed: onDismissLastPath,
+                ),
+              ],
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class SftpDownloadTarget {
+  final String directory;
+  final String fileName;
+  final bool rememberDirectory;
+
+  const SftpDownloadTarget({
+    required this.directory,
+    required this.fileName,
+    this.rememberDirectory = false,
+  });
+
+  String get fullPath => joinPath(directory, fileName);
+}
+
+class SftpDownloadDestinationDialog extends StatefulWidget {
+  final String itemName;
+  final String remotePath;
+  final String fileSizeFormatted;
+  final String initialDirectory;
+  final bool defaultRememberDirectory;
+  final Future<String?> Function(String currentDir)? onBrowseDirectory;
+
+  const SftpDownloadDestinationDialog({
+    super.key,
+    required this.itemName,
+    required this.remotePath,
+    required this.fileSizeFormatted,
+    required this.initialDirectory,
+    this.defaultRememberDirectory = false,
+    this.onBrowseDirectory,
+  });
+
+  @override
+  State<SftpDownloadDestinationDialog> createState() =>
+      _SftpDownloadDestinationDialogState();
+}
+
+class _SftpDownloadDestinationDialogState
+    extends State<SftpDownloadDestinationDialog> {
+  late final TextEditingController _dirController;
+  late final TextEditingController _nameController;
+  late bool _rememberDirectory;
+
+  @override
+  void initState() {
+    super.initState();
+    _dirController = TextEditingController(text: widget.initialDirectory);
+    _nameController = TextEditingController(text: widget.itemName);
+    _rememberDirectory = widget.defaultRememberDirectory;
+  }
+
+  @override
+  void dispose() {
+    _dirController.dispose();
+    _nameController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _browseDirectory() async {
+    final current = _dirController.text.trim();
+    final picked = widget.onBrowseDirectory != null
+        ? await widget.onBrowseDirectory!(current)
+        : await FilePicker.getDirectoryPath(
+            dialogTitle: 'Select Download Folder',
+            initialDirectory: current.isNotEmpty ? current : null,
+          );
+    if (picked != null && picked.trim().isNotEmpty && mounted) {
+      setState(() {
+        _dirController.text = picked.trim();
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final dir = _dirController.text.trim();
+    final name = _nameController.text.trim();
+    final canDownload = dir.isNotEmpty && name.isNotEmpty;
+    final previewPath = canDownload ? joinPath(dir, name) : 'Select a folder and filename';
+
+    return AlertDialog(
+      backgroundColor: AppColors.surface,
+      title: const Row(
+        children: [
+          Icon(Icons.download_rounded, color: AppColors.purple, size: 22),
+          SizedBox(width: 10),
+          Text('Choose Download Path'),
+        ],
+      ),
+      content: SizedBox(
+        width: 500,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'Remote: ${widget.remotePath} (${widget.fileSizeFormatted})',
+                style: const TextStyle(
+                  fontFamily: 'monospace',
+                  fontSize: 11.5,
+                  color: AppColors.textMuted,
+                ),
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
+              const SizedBox(height: 14),
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _dirController,
+                      onChanged: (_) => setState(() {}),
+                      style: const TextStyle(
+                        fontFamily: 'monospace',
+                        fontSize: 12.5,
+                      ),
+                      decoration: const InputDecoration(
+                        labelText: 'Download Folder *',
+                        hintText: '/home/user/Downloads',
+                        prefixIcon: Icon(Icons.folder_outlined, size: 18),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Padding(
+                    padding: const EdgeInsets.only(top: 4),
+                    child: OutlinedButton.icon(
+                      onPressed: _browseDirectory,
+                      icon: const Icon(Icons.folder_open, size: 16),
+                      label: const Text('Browse'),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: AppColors.purple,
+                        side: const BorderSide(color: AppColors.purple),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 15,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: _nameController,
+                onChanged: (_) => setState(() {}),
+                style: const TextStyle(fontFamily: 'monospace', fontSize: 12.5),
+                decoration: const InputDecoration(
+                  labelText: 'File Name *',
+                  prefixIcon: Icon(Icons.insert_drive_file_outlined, size: 18),
+                ),
+              ),
+              const SizedBox(height: 12),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: AppColors.background,
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: AppColors.border),
+                ),
+                child: Text(
+                  'Save to: $previewPath',
+                  style: const TextStyle(
+                    fontFamily: 'monospace',
+                    fontSize: 11.5,
+                    color: AppColors.cyan,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 8),
+              CheckboxListTile(
+                value: _rememberDirectory,
+                onChanged: (val) =>
+                    setState(() => _rememberDirectory = val ?? false),
+                controlAffinity: ListTileControlAffinity.leading,
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                activeColor: AppColors.purple,
+                title: const Text(
+                  'Remember as default download folder',
+                  style: TextStyle(fontSize: 12.5, color: AppColors.textSecondary),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Cancel'),
+        ),
+        ElevatedButton.icon(
+          onPressed: canDownload
+              ? () {
+                  Navigator.pop(
+                    context,
+                    SftpDownloadTarget(
+                      directory: dir,
+                      fileName: name,
+                      rememberDirectory: _rememberDirectory,
+                    ),
+                  );
+                }
+              : null,
+          icon: const Icon(Icons.download, size: 16),
+          label: const Text('Download'),
+          style: ElevatedButton.styleFrom(
+            backgroundColor: AppColors.purple,
+            foregroundColor: Colors.white,
+          ),
+        ),
+      ],
     );
   }
 }
